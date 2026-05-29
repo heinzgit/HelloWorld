@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>历年中考分数查询</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="hero">
+        <div>
+          <h1>历年中考分数查询</h1>
+          <p class="subtitle">分别填写两所高中及筛选条件，比较历年录取分数线变化。</p>
+        </div>
+      </section>
+
+      <nav class="page-tabs" aria-label="功能切换">
+        <a class="page-tab" href="/">普通查询</a>
+        <a class="page-tab active" href="/compare.html" aria-current="page">学校对比</a>
+      </nav>
+
+      <section class="ad-slot ad-slot-top" aria-label="广告">
+        <div>
+          <strong>广告位招租</strong>
+          <span>面向上海升学、教育服务、学习工具开放合作展示位。</span>
+        </div>
+        <a href="/contact.html">联系合作</a>
+      </section>
+
+      <section class="compare-toolbar" aria-label="学校对比条件">
+        <form id="compareForm" class="compare-form">
+          <fieldset class="compare-side">
+            <legend>学校 A</legend>
+            <label class="field">
+              <span>高中学校</span>
+              <input id="schoolA" name="schoolA" type="search" placeholder="输入高中名称" autocomplete="off" required />
+            </label>
+            <label class="field">
+              <span>年份</span>
+              <select id="yearA" name="yearA">
+                <option value="">全部年份</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>录取区</span>
+              <select id="districtNameA" name="districtNameA">
+                <option value="">全部区</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>录取批次</span>
+              <select id="batchTypeA" name="batchTypeA">
+                <option value="">全部批次</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>初中学校</span>
+              <input id="juniorHighNameA" name="juniorHighNameA" type="search" placeholder="输入初中名称" autocomplete="off" />
+            </label>
+          </fieldset>
+
+          <fieldset class="compare-side">
+            <legend>学校 B</legend>
+            <label class="field">
+              <span>高中学校</span>
+              <input id="schoolB" name="schoolB" type="search" placeholder="输入高中名称" autocomplete="off" required />
+            </label>
+            <label class="field">
+              <span>年份</span>
+              <select id="yearB" name="yearB">
+                <option value="">全部年份</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>录取区</span>
+              <select id="districtNameB" name="districtNameB">
+                <option value="">全部区</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>录取批次</span>
+              <select id="batchTypeB" name="batchTypeB">
+                <option value="">全部批次</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>初中学校</span>
+              <input id="juniorHighNameB" name="juniorHighNameB" type="search" placeholder="输入初中名称" autocomplete="off" />
+            </label>
+          </fieldset>
+
+          <div class="compare-actions">
+            <button id="compareBtn" class="primary-btn" type="submit">开始对比</button>
+            <button id="compareResetBtn" class="ghost-btn" type="button">重置</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="compareChartPanel" class="trend-panel" aria-label="学校分数线对比图" hidden>
+        <div class="table-head">
+          <div>
+            <h2>分数线趋势对比</h2>
+            <p id="compareChartHint">对比结果会展示两所学校的分数线变化。</p>
+          </div>
+        </div>
+        <div class="trend-body">
+          <div id="compareChart" class="trend-chart" role="img" aria-label="两所学校分数线趋势对比图"></div>
+        </div>
+      </section>
+
+      <section class="result-panel">
+        <div class="table-head">
+          <div>
+            <h2>对比结果</h2>
+            <p id="compareHint">填写两侧条件后点击开始对比。</p>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>年份</th>
+                <th id="scoreAHead">学校 A 分数线</th>
+                <th id="scoreBHead">学校 B 分数线</th>
+                <th>差值 A - B</th>
+              </tr>
+            </thead>
+            <tbody id="compareRows">
+              <tr>
+                <td colspan="4" class="empty-cell">填写条件后点击开始对比</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="ad-slot ad-slot-bottom" aria-label="广告">
+        <div>
+          <strong>广告合作</strong>
+          <span>为关注中考升学的家庭展示可信服务与工具。</span>
+        </div>
+        <a href="/contact.html">了解合作</a>
+      </section>
+
+      <footer class="site-footer">
+        <span>历年中考分数查询</span>
+        <nav aria-label="站点链接">
+          <a href="/about.html">关于本站</a>
+          <a href="/privacy.html">隐私政策</a>
+          <a href="/contact.html">联系合作</a>
+        </nav>
+      </footer>
+    </main>
+
+    <script type="module" src="/compare.js"></script>
+  </body>
+</html>

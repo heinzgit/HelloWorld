@@ -1,0 +1,668 @@
+import 'dotenv/config';
+import cors from 'cors';
+import express from 'express';
+import mysql from 'mysql2/promise';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const port = Number(process.env.PORT || 3000);
+const host = process.env.HOST || '127.0.0.1';
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'https://example.com,http://localhost:3000,http://127.0.0.1:3000,http://localhost:3033,http://127.0.0.1:3033')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const rateLimitWindowMs = Number(process.env.API_RATE_LIMIT_WINDOW_MS || 60_000);
+const rateLimitMaxRequests = Number(process.env.API_RATE_LIMIT_MAX || 120);
+
+const dbConfig = {
+  host: process.env.DB_HOST || '127.0.0.1',
+  port: Number(process.env.DB_PORT || 3306),
+  user: process.env.DB_USER || 'root',
+  password: process.env.DB_PASSWORD || '',
+  database: process.env.DB_NAME,
+  waitForConnections: true,
+  connectionLimit: 10,
+  namedPlaceholders: true
+};
+
+if (!dbConfig.database) {
+  console.warn('DB_NAME is not set. The application queries require a MySQL database name.');
+}
+
+if (process.env.NODE_ENV === 'production' && ['127.0.0.1', 'localhost'].includes(dbConfig.host)) {
+  console.warn(
+    'DB_HOST points to localhost in production. In Docker this means the app container itself, not the host machine or another database container.'
+  );
+}
+
+const corsOptions = {
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+      return;
+    }
+
+    callback(null, false);
+  }
+};
+
+const rateLimitBuckets = new Map();
+
+function getClientIp(req) {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function isAllowedUrl(value) {
+  if (!value) return false;
+
+  try {
+    return allowedOrigins.includes(new URL(value).origin);
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedApiSource(req) {
+  const origin = req.get('origin');
+  const referer = req.get('referer');
+  const secFetchSite = req.get('sec-fetch-site');
+
+  if (origin) return allowedOrigins.includes(origin);
+  if (referer) return isAllowedUrl(referer);
+  if (secFetchSite) return ['same-origin', 'same-site', 'none'].includes(secFetchSite);
+
+  return process.env.NODE_ENV !== 'production';
+}
+
+function apiSourceGuard(req, res, next) {
+  if (!isAllowedApiSource(req)) {
+    res.status(403).json({ message: 'API request origin is not allowed.' });
+    return;
+  }
+
+  next();
+}
+
+function apiRateLimit(req, res, next) {
+  const now = Date.now();
+  const key = `${getClientIp(req)}:${req.path}`;
+  const bucket = rateLimitBuckets.get(key);
+
+  if (!bucket || now > bucket.resetAt) {
+    rateLimitBuckets.set(key, {
+      count: 1,
+      resetAt: now + rateLimitWindowMs
+    });
+    next();
+    return;
+  }
+
+  bucket.count += 1;
+
+  if (bucket.count > rateLimitMaxRequests) {
+    res.set('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)));
+    res.status(429).json({ message: 'Too many API requests. Please try again later.' });
+    return;
+  }
+
+  next();
+}
+
+app.use(cors(corsOptions));
+app.use(express.json());
+app.use('/api', apiSourceGuard, apiRateLimit);
+app.use(express.static(path.join(__dirname, 'public')));
+
+const pool = mysql.createPool(dbConfig);
+let schoolNames = [];
+let juniorHighNames = [];
+
+function normalizeText(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim();
+}
+
+function normalizeInt(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function normalizePage(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+async function loadSchoolNames() {
+  try {
+    const [rows] = await pool.query(
+      'SELECT DISTINCT school_name AS value FROM admission_score WHERE school_name IS NOT NULL AND school_name <> "" ORDER BY school_name'
+    );
+    schoolNames = rows.map((row) => row.value).filter(Boolean);
+    console.log(`Loaded ${schoolNames.length} school names for suggestions.`);
+  } catch (error) {
+    schoolNames = [];
+    console.warn(`School suggestions are disabled because school names failed to load: ${error.message}`);
+  }
+}
+
+async function loadJuniorHighNames() {
+  try {
+    const [rows] = await pool.query(
+      'SELECT DISTINCT junior_high_name AS value FROM admission_score WHERE junior_high_name IS NOT NULL AND junior_high_name <> "" ORDER BY junior_high_name'
+    );
+    juniorHighNames = rows.map((row) => row.value).filter(Boolean);
+    console.log(`Loaded ${juniorHighNames.length} junior high names for suggestions.`);
+  } catch (error) {
+    juniorHighNames = [];
+    console.warn(`Junior high suggestions are disabled because junior high names failed to load: ${error.message}`);
+  }
+}
+
+function getSuggestions(source, query) {
+  const keyword = normalizeText(query).toLowerCase();
+  if (!keyword) return [];
+
+  const startsWithMatches = [];
+  const containsMatches = [];
+
+  for (const name of source) {
+    const normalizedName = name.toLowerCase();
+    if (normalizedName.startsWith(keyword)) {
+      startsWithMatches.push(name);
+    } else if (normalizedName.includes(keyword)) {
+      containsMatches.push(name);
+    }
+
+    if (startsWithMatches.length >= 10) break;
+  }
+
+  if (startsWithMatches.length >= 10) {
+    return startsWithMatches.slice(0, 10);
+  }
+
+  return [...startsWithMatches, ...containsMatches].slice(0, 10);
+}
+
+function buildTrendGroupKey(row) {
+  return JSON.stringify([
+    row.districtName ?? '',
+    row.batchType ?? '',
+    row.juniorHighName ?? '',
+    row.schoolName ?? ''
+  ]);
+}
+
+function buildCompareRowKey(row) {
+  return JSON.stringify([
+    row.districtName ?? '',
+    row.batchType ?? '',
+    row.juniorHighName ?? '',
+    row.schoolName ?? '',
+    row.score ?? ''
+  ]);
+}
+
+function buildWhere(query) {
+  const where = [];
+  const params = {};
+
+  const keyword = normalizeText(query.keyword);
+  const districtName = normalizeText(query.districtName);
+  const batchType = normalizeText(query.batchType);
+  const schoolName = normalizeText(query.schoolName);
+  const juniorHighName = normalizeText(query.juniorHighName);
+  const year = normalizeInt(query.year);
+  const minScore = query.minScore === '' ? null : Number(query.minScore);
+  const maxScore = query.maxScore === '' ? null : Number(query.maxScore);
+
+  if (keyword) {
+    where.push(`(
+      school_name LIKE :keyword
+      OR district_name LIKE :keyword
+      OR junior_high_name LIKE :keyword
+      OR batch_type LIKE :keyword
+    )`);
+    params.keyword = `%${keyword}%`;
+  }
+
+  if (districtName) {
+    where.push('district_name = :districtName');
+    params.districtName = districtName;
+  }
+
+  if (batchType) {
+    where.push('batch_type = :batchType');
+    params.batchType = batchType;
+  }
+
+  if (schoolName) {
+    where.push('school_name LIKE :schoolName');
+    params.schoolName = `%${schoolName}%`;
+  }
+
+  if (juniorHighName) {
+    where.push('junior_high_name = :juniorHighName');
+    params.juniorHighName = juniorHighName;
+  }
+
+  if (year) {
+    where.push('year = :year');
+    params.year = year;
+  }
+
+  if (Number.isFinite(minScore)) {
+    where.push('score >= :minScore');
+    params.minScore = minScore;
+  }
+
+  if (Number.isFinite(maxScore)) {
+    where.push('score <= :maxScore');
+    params.maxScore = maxScore;
+  }
+
+  return {
+    sql: where.length ? `WHERE ${where.join(' AND ')}` : '',
+    params
+  };
+}
+
+function buildCompareCriteria(query, suffix) {
+  return {
+    label: suffix === 'A' ? '学校 A' : '学校 B',
+    schoolName: normalizeText(query[`school${suffix}`]),
+    year: normalizeInt(query[`year${suffix}`]),
+    districtName: normalizeText(query[`districtName${suffix}`]),
+    batchType: normalizeText(query[`batchType${suffix}`]),
+    juniorHighName: normalizeText(query[`juniorHighName${suffix}`])
+  };
+}
+
+function buildCompareWhere(criteria, suffix) {
+  const where = [];
+  const params = {};
+
+  if (!criteria.schoolName) {
+    return {
+      error: `${criteria.label}的高中学校名不能为空。`
+    };
+  }
+
+  where.push(`school_name LIKE :schoolName${suffix}`);
+  params[`schoolName${suffix}`] = `%${criteria.schoolName}%`;
+
+  if (criteria.year) {
+    where.push(`year = :year${suffix}`);
+    params[`year${suffix}`] = criteria.year;
+  }
+
+  if (criteria.districtName) {
+    where.push(`district_name = :districtName${suffix}`);
+    params[`districtName${suffix}`] = criteria.districtName;
+  }
+
+  if (criteria.batchType) {
+    where.push(`batch_type = :batchType${suffix}`);
+    params[`batchType${suffix}`] = criteria.batchType;
+  }
+
+  if (criteria.juniorHighName) {
+    where.push(`junior_high_name = :juniorHighName${suffix}`);
+    params[`juniorHighName${suffix}`] = criteria.juniorHighName;
+  }
+
+  return {
+    sql: `WHERE ${where.join(' AND ')}`,
+    params
+  };
+}
+
+function findAmbiguousCompareRows(rows, criteria) {
+  const rowsByYear = new Map();
+
+  rows.forEach((row) => {
+    if (!Number.isFinite(Number(row.year))) return;
+    if (!rowsByYear.has(row.year)) rowsByYear.set(row.year, []);
+    rowsByYear.get(row.year).push(row);
+  });
+
+  for (const [year, yearRows] of rowsByYear.entries()) {
+    const uniqueRows = new Set(yearRows.map(buildCompareRowKey));
+    if (uniqueRows.size > 1) {
+      return {
+        year,
+        count: uniqueRows.size,
+        message: `“${criteria.schoolName}”在 ${year} 年匹配到 ${uniqueRows.size} 条分数线，请继续填写录取区、批次或初中学校后再比较。`
+      };
+    }
+  }
+
+  return null;
+}
+
+function normalizeCompareSeries(rows, criteria) {
+  const pointsByYear = new Map();
+
+  rows.forEach((row) => {
+    if (!Number.isFinite(Number(row.year))) return;
+    if (!pointsByYear.has(row.year)) {
+      pointsByYear.set(row.year, {
+        year: row.year,
+        score: row.score === null ? null : Number(row.score),
+        districtName: row.districtName,
+        batchType: row.batchType,
+        juniorHighName: row.juniorHighName,
+        schoolName: row.schoolName
+      });
+    }
+  });
+
+  return {
+    label: criteria.label,
+    querySchoolName: criteria.schoolName,
+    displaySchoolName: rows[0]?.schoolName || criteria.schoolName,
+    points: [...pointsByYear.values()].sort((a, b) => a.year - b.year)
+  };
+}
+
+function buildCompareResultRows(seriesA, seriesB, criteriaA, criteriaB) {
+  const pointAByYear = new Map(seriesA.points.map((point) => [point.year, point]));
+  const pointBByYear = new Map(seriesB.points.map((point) => [point.year, point]));
+  const makeRow = (yearA, yearB) => {
+    const pointA = pointAByYear.get(yearA);
+    const pointB = pointBByYear.get(yearB);
+    const hasBothScores = Number.isFinite(pointA?.score) && Number.isFinite(pointB?.score);
+
+    return {
+      year: yearA === yearB ? String(yearA) : `${yearA} / ${yearB}`,
+      yearA,
+      yearB,
+      scoreA: pointA?.score ?? null,
+      scoreB: pointB?.score ?? null,
+      diff: hasBothScores ? Number((pointA.score - pointB.score).toFixed(2)) : null
+    };
+  };
+
+  if (criteriaA.year && criteriaB.year) {
+    return [makeRow(criteriaA.year, criteriaB.year)];
+  }
+
+  if (criteriaA.year) {
+    const yearsB = seriesB.points.map((point) => point.year);
+    return yearsB.length ? yearsB.map((yearB) => makeRow(criteriaA.year, yearB)) : [makeRow(criteriaA.year, criteriaA.year)];
+  }
+
+  if (criteriaB.year) {
+    const yearsA = seriesA.points.map((point) => point.year);
+    return yearsA.length ? yearsA.map((yearA) => makeRow(yearA, criteriaB.year)) : [makeRow(criteriaB.year, criteriaB.year)];
+  }
+
+  const years = [...new Set([...pointAByYear.keys(), ...pointBByYear.keys()])].sort((a, b) => a - b);
+  return years.map((year) => makeRow(year, year));
+}
+
+async function loadCompareSeries(criteria, suffix) {
+  const built = buildCompareWhere(criteria, suffix);
+  if (built.error) {
+    return {
+      ok: false,
+      message: built.error
+    };
+  }
+
+  const [rows] = await pool.execute(
+    `SELECT
+      year,
+      district_name AS districtName,
+      batch_type AS batchType,
+      junior_high_name AS juniorHighName,
+      school_name AS schoolName,
+      CAST(score AS CHAR) AS score
+    FROM admission_score
+    ${built.sql}
+    ORDER BY year ASC, district_name ASC, batch_type ASC, junior_high_name ASC, school_name ASC, score DESC`,
+    built.params
+  );
+
+  const ambiguity = findAmbiguousCompareRows(rows, criteria);
+  if (ambiguity) {
+    return {
+      ok: false,
+      message: ambiguity.message,
+      ambiguity
+    };
+  }
+
+  return {
+    ok: true,
+    series: normalizeCompareSeries(rows, criteria)
+  };
+}
+
+app.get('/api/health', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(500).json({ ok: false, message: error.message });
+  }
+});
+
+app.get('/api/filters', async (_req, res, next) => {
+  try {
+    const [years] = await pool.query(
+      'SELECT DISTINCT year AS value FROM admission_score WHERE year IS NOT NULL ORDER BY year DESC'
+    );
+    const [districts] = await pool.query(
+      'SELECT DISTINCT district_name AS value FROM admission_score WHERE district_name IS NOT NULL AND district_name <> "" ORDER BY district_name'
+    );
+    const [batches] = await pool.query(
+      'SELECT DISTINCT batch_type AS value FROM admission_score WHERE batch_type IS NOT NULL AND batch_type <> "" ORDER BY batch_type'
+    );
+
+    res.json({
+      years: years.map((item) => item.value),
+      districts: districts.map((item) => item.value),
+      batches: batches.map((item) => item.value)
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/school-suggestions', (req, res) => {
+  res.json({
+    suggestions: getSuggestions(schoolNames, req.query.q)
+  });
+});
+
+app.get('/api/junior-high-suggestions', (req, res) => {
+  res.json({
+    suggestions: getSuggestions(juniorHighNames, req.query.q)
+  });
+});
+
+app.get('/api/scores', async (req, res, next) => {
+  try {
+    const page = normalizePage(req.query.page, 1);
+    const pageSize = Math.min(normalizePage(req.query.pageSize, 20), 100);
+    const offset = (page - 1) * pageSize;
+    const { sql, params } = buildWhere(req.query);
+
+    const [countRows] = await pool.execute(
+      `SELECT COUNT(*) AS total FROM admission_score ${sql}`,
+      params
+    );
+
+    const [rows] = await pool.execute(
+      `SELECT
+        id,
+        year,
+        district_name AS districtName,
+        batch_type AS batchType,
+        junior_high_name AS juniorHighName,
+        school_name AS schoolName,
+        CAST(score AS CHAR) AS score
+      FROM admission_score
+      ${sql}
+      ORDER BY year DESC, batch_type ASC, score DESC, district_name ASC, school_name ASC
+      LIMIT ${pageSize} OFFSET ${offset}`,
+      params
+    );
+
+    res.json({
+      page,
+      pageSize,
+      total: countRows[0].total,
+      data: rows
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/trend', async (req, res, next) => {
+  try {
+    const { sql, params } = buildWhere(req.query);
+    const [rows] = await pool.execute(
+      `SELECT
+        year,
+        district_name AS districtName,
+        batch_type AS batchType,
+        junior_high_name AS juniorHighName,
+        school_name AS schoolName,
+        CAST(score AS CHAR) AS score
+      FROM admission_score
+      ${sql}
+      ORDER BY year ASC`,
+      params
+    );
+
+    const groups = new Map();
+    rows.forEach((row) => {
+      const key = buildTrendGroupKey(row);
+
+      if (!groups.has(key)) {
+        groups.set(key, {
+          districtName: row.districtName,
+          batchType: row.batchType,
+          juniorHighName: row.juniorHighName,
+          schoolName: row.schoolName,
+          points: []
+        });
+      }
+
+      groups.get(key).points.push({
+        year: row.year,
+        score: row.score === null ? null : Number(row.score)
+      });
+    });
+
+    if (rows.length === 0) {
+      res.json({
+        available: false,
+        groupCount: groups.size,
+        message: '当前条件下没有可绘制趋势图的数据。'
+      });
+      return;
+    }
+
+    if (groups.size !== 1) {
+      res.json({
+        available: false,
+        groupCount: groups.size,
+        message: '当前查询结果中除年份和分数线外仍包含多组不同字段，请继续收窄查询条件后查看趋势图。'
+      });
+      return;
+    }
+
+    const group = [...groups.values()][0];
+    const chartPoints = group.points.filter(
+      (point) => Number.isFinite(Number(point.year)) && Number.isFinite(point.score)
+    );
+    const years = new Set(chartPoints.map((point) => point.year));
+
+    if (years.size < 2) {
+      res.json({
+        available: false,
+        groupCount: groups.size,
+        message: '当前查询结果至少需要包含两个年份且分数线不能为空，才能绘制分数趋势图。'
+      });
+      return;
+    }
+
+    const pointsByYear = new Map();
+    chartPoints.forEach((point) => {
+      const existing = pointsByYear.get(point.year);
+      if (!existing || point.score > existing.score) {
+        pointsByYear.set(point.year, point);
+      }
+    });
+
+    res.json({
+      available: true,
+      series: {
+        districtName: group.districtName,
+        batchType: group.batchType,
+        juniorHighName: group.juniorHighName,
+        schoolName: group.schoolName,
+        points: [...pointsByYear.values()].sort((a, b) => a.year - b.year)
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/compare', async (req, res, next) => {
+  try {
+    const criteriaA = buildCompareCriteria(req.query, 'A');
+    const criteriaB = buildCompareCriteria(req.query, 'B');
+    const [resultA, resultB] = await Promise.all([
+      loadCompareSeries(criteriaA, 'A'),
+      loadCompareSeries(criteriaB, 'B')
+    ]);
+
+    if (!resultA.ok || !resultB.ok) {
+      res.status(400).json({
+        available: false,
+        messages: [resultA, resultB].filter((result) => !result.ok).map((result) => result.message)
+      });
+      return;
+    }
+
+    res.json({
+      available: true,
+      seriesA: resultA.series,
+      seriesB: resultB.series,
+      rows: buildCompareResultRows(resultA.series, resultB.series, criteriaA, criteriaB)
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.use((error, _req, res, _next) => {
+  console.error(error);
+  if (error.message === 'Not allowed by CORS') {
+    res.status(403).json({
+      message: 'API request origin is not allowed.'
+    });
+    return;
+  }
+
+  res.status(500).json({
+    message: '服务器暂时无法完成查询，请检查数据库连接或稍后再试。'
+  });
+});
+
+app.listen(port, host, () => {
+  console.log(`Admission score query site is running at http://${host}:${port}`);
+  console.log(`MySQL target: ${dbConfig.user}@${dbConfig.host}:${dbConfig.port}/${dbConfig.database || '(missing DB_NAME)'}`);
+  loadSchoolNames();
+  loadJuniorHighNames();
+});

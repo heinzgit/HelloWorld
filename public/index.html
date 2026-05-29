@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>历年中考分数查询</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="hero">
+        <div>
+          <h1>历年中考分数查询</h1>
+          <p class="subtitle">按年份、区名、批次、学校和分数范围快速检索录取分数线。</p>
+        </div>
+      </section>
+
+      <nav class="page-tabs" aria-label="功能切换">
+        <a class="page-tab active" href="/" aria-current="page">普通查询</a>
+        <a class="page-tab" href="/compare.html">学校对比</a>
+      </nav>
+
+      <section class="ad-slot ad-slot-top" aria-label="广告">
+        <div>
+          <strong>广告位招租</strong>
+          <span>面向上海升学、教育服务、学习工具开放合作展示位。</span>
+        </div>
+        <a href="/contact.html">联系合作</a>
+      </section>
+
+      <section class="toolbar" aria-label="查询条件">
+        <label class="field">
+          <span>年份</span>
+          <select id="year">
+            <option value="">全部年份</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>录取区</span>
+          <select id="districtName">
+            <option value="">全部区</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>录取批次</span>
+          <select id="batchType">
+            <option value="">全部批次</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span>高中学校</span>
+          <input id="schoolName" type="search" placeholder="输入高中名称" autocomplete="off" />
+        </label>
+
+        <label class="field">
+          <span>初中学校</span>
+          <input id="juniorHighName" type="search" placeholder="输入初中名称" autocomplete="off" />
+        </label>
+
+        <label class="field">
+          <span>最低分</span>
+          <input id="minScore" type="number" inputmode="decimal" step="0.5" placeholder="如 580" />
+        </label>
+
+        <label class="field">
+          <span>最高分</span>
+          <input id="maxScore" type="number" inputmode="decimal" step="0.5" placeholder="如 720" />
+        </label>
+
+        <div class="actions">
+          <button id="searchBtn" class="primary-btn" type="button">查询</button>
+          <button id="resetBtn" class="ghost-btn" type="button">重置</button>
+        </div>
+      </section>
+
+      <section class="trend-panel" aria-label="分数趋势变化图" hidden>
+        <div class="table-head">
+          <div>
+            <h2>分数趋势</h2>
+            <p id="trendHint">当查询结果只剩年份和分数线变化时，会自动绘制趋势图。</p>
+          </div>
+        </div>
+        <div class="trend-body">
+          <div id="trendChart" class="trend-chart" role="img" aria-label="分数趋势变化图"></div>
+        </div>
+      </section>
+
+      <section class="result-panel">
+        <div class="table-head">
+          <div>
+            <h2>查询结果</h2>
+            <p id="resultHint">输入条件后点击查询，或直接查看全部记录。</p>
+          </div>
+          <label class="page-size">
+            每页
+            <select id="pageSize">
+              <option value="10">10</option>
+              <option value="20" selected>20</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>年份</th>
+                <th>录取区</th>
+                <th>录取批次</th>
+                <th>高中学校</th>
+                <th>初中学校</th>
+                <th class="score-col">分数线</th>
+              </tr>
+            </thead>
+            <tbody id="scoreRows">
+              <tr>
+                <td colspan="6" class="empty-cell">输入条件后点击查询</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="pagination">
+          <button id="prevPage" class="ghost-btn" type="button">上一页</button>
+          <span id="pageText">第 1 页</span>
+          <button id="nextPage" class="ghost-btn" type="button">下一页</button>
+        </div>
+      </section>
+
+      <section class="ad-slot ad-slot-bottom" aria-label="广告">
+        <div>
+          <strong>广告合作</strong>
+          <span>为关注中考升学的家庭展示可信服务与工具。</span>
+        </div>
+        <a href="/contact.html">了解合作</a>
+      </section>
+
+      <footer class="site-footer">
+        <span>历年中考分数查询</span>
+        <nav aria-label="站点链接">
+          <a href="/about.html">关于本站</a>
+          <a href="/privacy.html">隐私政策</a>
+          <a href="/contact.html">联系合作</a>
+        </nav>
+      </footer>
+
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
