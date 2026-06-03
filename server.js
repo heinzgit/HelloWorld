@@ -271,6 +271,44 @@ function buildWhere(query) {
   };
 }
 
+function getCompareCriteriaList(query) {
+  const bracketSeries = [];
+
+  Object.entries(query).forEach(([key, value]) => {
+    const match = key.match(/^series\[(\d+)]\[(school|year|districtName|batchType|juniorHighName)]$/);
+    if (!match) return;
+    const index = Number(match[1]);
+    const field = match[2];
+    if (!bracketSeries[index]) bracketSeries[index] = {};
+    bracketSeries[index][field] = value;
+  });
+
+  const series = bracketSeries.length
+    ? bracketSeries.filter(Boolean)
+    : Array.isArray(query.series)
+      ? query.series
+      : Object.values(query.series || {});
+  const criteriaList = series
+    .map((item, index) => ({
+      label: `条件 ${index + 1}`,
+      schoolName: normalizeText(item?.school),
+      year: normalizeInt(item?.year),
+      districtName: normalizeText(item?.districtName),
+      batchType: normalizeText(item?.batchType),
+      juniorHighName: normalizeText(item?.juniorHighName)
+    }))
+    .filter((criteria) => criteria.schoolName);
+
+  if (criteriaList.length) return criteriaList;
+
+  return ['A', 'B']
+    .map((suffix, index) => ({
+      ...buildCompareCriteria(query, suffix),
+      label: `条件 ${index + 1}`
+    }))
+    .filter((criteria) => criteria.schoolName);
+}
+
 function buildCompareCriteria(query, suffix) {
   return {
     label: suffix === 'A' ? '学校 A' : '学校 B',
@@ -369,40 +407,14 @@ function normalizeCompareSeries(rows, criteria) {
   };
 }
 
-function buildCompareResultRows(seriesA, seriesB, criteriaA, criteriaB) {
-  const pointAByYear = new Map(seriesA.points.map((point) => [point.year, point]));
-  const pointBByYear = new Map(seriesB.points.map((point) => [point.year, point]));
-  const makeRow = (yearA, yearB) => {
-    const pointA = pointAByYear.get(yearA);
-    const pointB = pointBByYear.get(yearB);
-    const hasBothScores = Number.isFinite(pointA?.score) && Number.isFinite(pointB?.score);
+function buildCompareResultRows(seriesList) {
+  const pointMaps = seriesList.map((series) => new Map(series.points.map((point) => [point.year, point])));
+  const years = [...new Set(seriesList.flatMap((series) => series.points.map((point) => point.year)))].sort((a, b) => a - b);
 
-    return {
-      year: yearA === yearB ? String(yearA) : `${yearA} / ${yearB}`,
-      yearA,
-      yearB,
-      scoreA: pointA?.score ?? null,
-      scoreB: pointB?.score ?? null,
-      diff: hasBothScores ? Number((pointA.score - pointB.score).toFixed(2)) : null
-    };
-  };
-
-  if (criteriaA.year && criteriaB.year) {
-    return [makeRow(criteriaA.year, criteriaB.year)];
-  }
-
-  if (criteriaA.year) {
-    const yearsB = seriesB.points.map((point) => point.year);
-    return yearsB.length ? yearsB.map((yearB) => makeRow(criteriaA.year, yearB)) : [makeRow(criteriaA.year, criteriaA.year)];
-  }
-
-  if (criteriaB.year) {
-    const yearsA = seriesA.points.map((point) => point.year);
-    return yearsA.length ? yearsA.map((yearA) => makeRow(yearA, criteriaB.year)) : [makeRow(criteriaB.year, criteriaB.year)];
-  }
-
-  const years = [...new Set([...pointAByYear.keys(), ...pointBByYear.keys()])].sort((a, b) => a - b);
-  return years.map((year) => makeRow(year, year));
+  return years.map((year) => ({
+    year: String(year),
+    scores: pointMaps.map((pointMap) => pointMap.get(year)?.score ?? null)
+  }));
 }
 
 async function loadCompareSeries(criteria, suffix) {
@@ -620,26 +632,33 @@ app.get('/api/trend', async (req, res, next) => {
 
 app.get('/api/compare', async (req, res, next) => {
   try {
-    const criteriaA = buildCompareCriteria(req.query, 'A');
-    const criteriaB = buildCompareCriteria(req.query, 'B');
-    const [resultA, resultB] = await Promise.all([
-      loadCompareSeries(criteriaA, 'A'),
-      loadCompareSeries(criteriaB, 'B')
-    ]);
+    const criteriaList = getCompareCriteriaList(req.query);
 
-    if (!resultA.ok || !resultB.ok) {
+    if (criteriaList.length < 2) {
       res.status(400).json({
         available: false,
-        messages: [resultA, resultB].filter((result) => !result.ok).map((result) => result.message)
+        messages: ['请至少填写两组高中学校名。']
       });
       return;
     }
 
+    const results = await Promise.all(criteriaList.map((criteria, index) => loadCompareSeries(criteria, `series${index}`)));
+    const failedResults = results.filter((result) => !result.ok);
+
+    if (failedResults.length) {
+      res.status(400).json({
+        available: false,
+        messages: failedResults.map((result) => result.message)
+      });
+      return;
+    }
+
+    const series = results.map((result) => result.series);
+
     res.json({
       available: true,
-      seriesA: resultA.series,
-      seriesB: resultB.series,
-      rows: buildCompareResultRows(resultA.series, resultB.series, criteriaA, criteriaB)
+      series,
+      rows: buildCompareResultRows(series)
     });
   } catch (error) {
     next(error);
