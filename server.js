@@ -14,6 +14,13 @@ const host = process.env.HOST || '127.0.0.1';
 const rateLimitWindowMs = Number(process.env.API_RATE_LIMIT_WINDOW_MS || 60_000);
 const rateLimitMaxRequests = Number(process.env.API_RATE_LIMIT_MAX || 120);
 const requireKnownApiSource = process.env.API_REQUIRE_KNOWN_SOURCE === 'true';
+const accessLogEnabled = process.env.API_ACCESS_LOG_ENABLED !== 'false';
+const accessLogTableName = normalizeSqlIdentifier(process.env.API_ACCESS_LOG_TABLE || 'api_access_log');
+const accessLogExcludedPaths = new Set([
+  '/api/school-suggestions',
+  '/api/junior-high-suggestions'
+]);
+const trustProxy = parseTrustProxy(process.env.TRUST_PROXY || 'loopback');
 
 const dbConfig = {
   host: process.env.DB_HOST || '127.0.0.1',
@@ -35,6 +42,8 @@ if (process.env.NODE_ENV === 'production' && ['127.0.0.1', 'localhost'].includes
     'DB_HOST points to localhost in production. In Docker this means the app container itself, not the host machine or another database container.'
   );
 }
+
+app.set('trust proxy', trustProxy);
 
 const rateLimitBuckets = new Map();
 const configuredAllowedOrigins = parseAllowedOrigins(
@@ -86,8 +95,64 @@ function isAllowedRequestOrigin(req, origin) {
   return allowedApiOrigins.has(normalizedOrigin) || getRequestHostOrigins(req).has(normalizedOrigin);
 }
 
+function normalizeSqlIdentifier(value) {
+  const identifier = String(value || '').trim();
+  if (/^[A-Za-z0-9_]+$/.test(identifier)) return identifier;
+
+  console.warn(`Invalid API_ACCESS_LOG_TABLE "${identifier}". Falling back to api_access_log.`);
+  return 'api_access_log';
+}
+
+function quoteIdentifier(identifier) {
+  return `\`${identifier.replaceAll('`', '``')}\``;
+}
+
+function parseTrustProxy(value) {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  if (/^\d+$/.test(normalized)) return Number(normalized);
+  return value;
+}
+
 function getClientIp(req) {
   return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function getClientIpChain(req) {
+  const forwardedFor = req.get('x-forwarded-for');
+  if (!forwardedFor) return '';
+  return forwardedFor
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .join(', ');
+}
+
+function getApiPath(req) {
+  return `${req.baseUrl || ''}${req.path || ''}` || req.originalUrl.split('?')[0];
+}
+
+function getApiFeature(apiPath) {
+  const featureMap = {
+    '/api/health': 'health_check',
+    '/api/filters': 'load_filters',
+    '/api/school-suggestions': 'school_suggestions',
+    '/api/junior-high-suggestions': 'junior_high_suggestions',
+    '/api/scores': 'score_search',
+    '/api/trend': 'trend_chart',
+    '/api/compare': 'score_compare'
+  };
+
+  return featureMap[apiPath] || 'unknown_api';
+}
+
+function safeJson(value) {
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return '{}';
+  }
 }
 
 function apiRateLimit(req, res, next) {
@@ -157,7 +222,72 @@ function apiSourceGuard(req, res, next) {
   next();
 }
 
+function writeApiAccessLog(entry) {
+  if (!accessLogEnabled) return;
+
+  pool.execute(
+    `INSERT INTO ${quoteIdentifier(accessLogTableName)} (
+      ip_address,
+      ip_chain,
+      method,
+      path,
+      feature,
+      query_params,
+      status_code,
+      duration_ms,
+      user_agent,
+      origin,
+      referer
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      entry.ipAddress,
+      entry.ipChain || null,
+      entry.method,
+      entry.path,
+      entry.feature,
+      entry.queryParams,
+      entry.statusCode,
+      entry.durationMs,
+      entry.userAgent || null,
+      entry.origin || null,
+      entry.referer || null
+    ]
+  ).catch((error) => {
+    console.warn(`Failed to write API access log: ${error.message}`);
+  });
+}
+
+function apiAccessLogger(req, res, next) {
+  const apiPath = getApiPath(req);
+
+  if (!accessLogEnabled || accessLogExcludedPaths.has(apiPath)) {
+    next();
+    return;
+  }
+
+  const startedAt = Date.now();
+
+  res.on('finish', () => {
+    writeApiAccessLog({
+      ipAddress: getClientIp(req),
+      ipChain: getClientIpChain(req),
+      method: req.method,
+      path: apiPath,
+      feature: getApiFeature(apiPath),
+      queryParams: safeJson(req.query),
+      statusCode: res.statusCode,
+      durationMs: Date.now() - startedAt,
+      userAgent: req.get('user-agent'),
+      origin: req.get('origin'),
+      referer: req.get('referer')
+    });
+  });
+
+  next();
+}
+
 app.use(express.json());
+app.use('/api', apiAccessLogger);
 app.use('/api', apiSourceGuard);
 app.use('/api', cors(apiCorsOptions));
 app.use('/api', apiRateLimit);
@@ -728,6 +858,11 @@ app.use((error, _req, res, _next) => {
 app.listen(port, host, () => {
   console.log(`Admission score query site is running at http://${host}:${port}`);
   console.log(`MySQL target: ${dbConfig.user}@${dbConfig.host}:${dbConfig.port}/${dbConfig.database || '(missing DB_NAME)'}`);
+  console.log(
+    accessLogEnabled
+      ? `API access logging is enabled. Writing to ${accessLogTableName}.`
+      : 'API access logging is disabled.'
+  );
   loadSchoolNames();
   loadJuniorHighNames();
 });

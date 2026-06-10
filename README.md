@@ -44,11 +44,66 @@ API_ALLOWED_ORIGINS=https://example.com,http://localhost:3000,http://127.0.0.1:3
 API_REQUIRE_KNOWN_SOURCE=false
 API_RATE_LIMIT_WINDOW_MS=60000
 API_RATE_LIMIT_MAX=120
+API_ACCESS_LOG_ENABLED=true
+API_ACCESS_LOG_TABLE=api_access_log
+TRUST_PROXY=loopback
 ```
 
 `API_ALLOWED_ORIGINS` 用逗号分隔允许访问 API 的网站来源。上线后请把 `https://example.com` 替换为真实域名。服务端会拒绝不在白名单内的 `Origin` / `Referer`，也会拒绝浏览器标记为跨站的 API 请求。
 
 `API_REQUIRE_KNOWN_SOURCE=true` 会进一步拒绝缺少 `Origin`、`Referer` 和 `Sec-Fetch-Site` 的 API 请求，可用于提高普通脚本直接调用的门槛；但它也可能影响健康检查、curl 调试或反向代理探活。来源检查不能替代登录鉴权，如果 API 数据需要按用户授权访问，应增加会话、令牌或签名校验。
+
+`API_ACCESS_LOG_ENABLED=true` 会记录 `/api/*` 的访问统计，但不会记录高频输入联想接口 `/api/school-suggestions` 和 `/api/junior-high-suggestions`；应用不会自动建表，请先在 MySQL 中执行下面的 DDL。`TRUST_PROXY` 用于在 Nginx 等反向代理后获取真实客户端 IP；单层 Nginx 反代通常可设置为 `loopback` 或 `1`，并确保代理传递 `X-Forwarded-For`。
+
+## 访问统计表
+
+```sql
+CREATE TABLE `api_access_log` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `accessed_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `ip_address` VARCHAR(45) NOT NULL,
+  `ip_chain` VARCHAR(512) DEFAULT NULL,
+  `method` VARCHAR(10) NOT NULL,
+  `path` VARCHAR(128) NOT NULL,
+  `feature` VARCHAR(64) NOT NULL,
+  `query_params` JSON DEFAULT NULL,
+  `status_code` INT NOT NULL,
+  `duration_ms` INT NOT NULL,
+  `user_agent` VARCHAR(512) DEFAULT NULL,
+  `origin` VARCHAR(255) DEFAULT NULL,
+  `referer` VARCHAR(1024) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_accessed_at` (`accessed_at`),
+  KEY `idx_ip_address` (`ip_address`),
+  KEY `idx_feature_accessed_at` (`feature`, `accessed_at`),
+  KEY `idx_path_accessed_at` (`path`, `accessed_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+```
+
+`feature` 字段会把接口映射为功能名：`score_search`、`trend_chart`、`score_compare`、`load_filters`、`health_check`。`query_params` 保存用户查询条件，例如年份、区、学校、分页参数等。
+
+常用统计 SQL：
+
+```sql
+-- 每天访问量
+SELECT DATE(accessed_at) AS day, COUNT(*) AS visits
+FROM api_access_log
+GROUP BY day
+ORDER BY day DESC;
+
+-- 各功能使用次数
+SELECT feature, COUNT(*) AS uses
+FROM api_access_log
+GROUP BY feature
+ORDER BY uses DESC;
+
+-- 最近的分数线查询条件
+SELECT accessed_at, ip_address, query_params
+FROM api_access_log
+WHERE feature = 'score_search'
+ORDER BY accessed_at DESC
+LIMIT 50;
+```
 
 ## Docker 部署
 
