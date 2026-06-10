@@ -68,6 +68,20 @@ function buildSeriesLabel(series) {
     .join(' - ');
 }
 
+function buildChartLegendLabel(series) {
+  const firstPoint = series.points[0] || {};
+  return [
+    series.displaySchoolName || series.querySchoolName,
+    firstPoint.districtName || '全部区',
+    firstPoint.batchType || '全部批次',
+    firstPoint.juniorHighName || '全部初中'
+  ].join('-');
+}
+
+function truncateLegendLabel(label) {
+  return label.length > 30 ? `${label.slice(0, 29)}...` : label;
+}
+
 function getSelectValues(name) {
   if (name === 'year') return state.filters.years;
   if (name === 'districtName') return state.filters.districts;
@@ -283,7 +297,7 @@ function renderRows(result) {
 function renderChart(result) {
   const chartSeries = result.series
     .map((series, index) => ({
-      label: buildSeriesLabel(series),
+      label: buildChartLegendLabel(series),
       color: seriesColors[index % seriesColors.length],
       points: series.points
         .map((point) => ({ year: Number(point.year), score: Number(point.score) }))
@@ -298,11 +312,11 @@ function renderChart(result) {
     return;
   }
 
-  const legendColumns = 3;
-  const legendRows = Math.ceil(chartSeries.length / legendColumns);
-  const width = Math.max(900, 180 + Math.min(chartSeries.length, legendColumns) * 280);
-  const height = 300 + legendRows * 24;
-  const padding = { top: 30, right: 40, bottom: 54 + legendRows * 24, left: 58 };
+  const legendWidth = 360;
+  const legendRowHeight = 26;
+  const width = 920;
+  const height = Math.max(320, 74 + chartSeries.length * legendRowHeight);
+  const padding = { top: 30, right: 36, bottom: 54, left: legendWidth + 58 };
   const xEdgeInset = 24;
   const plotWidth = width - padding.left - padding.right;
   const plotHeight = height - padding.top - padding.bottom;
@@ -338,6 +352,21 @@ function renderChart(result) {
   elements.chartHint.textContent = `已展示 ${chartSeries.length} 组条件的分数线趋势`;
   elements.chart.innerHTML = `
     <svg viewBox="0 0 ${width} ${height}" class="trend-svg compare-svg" aria-hidden="true">
+      <g class="chart-legend">
+        ${chartSeries
+          .map((series, index) => {
+            const y = padding.top + 18 + index * legendRowHeight;
+            const label = truncateLegendLabel(series.label);
+            return `
+              <line class="trend-line" style="stroke: ${series.color}" x1="22" y1="${y - 4}" x2="48" y2="${y - 4}" />
+              <text class="axis-label chart-legend-label" x="58" y="${y}" text-anchor="start">
+                <title>${escapeHtml(series.label)}</title>
+                ${escapeHtml(label)}
+              </text>
+            `;
+          })
+          .join('')}
+      </g>
       <line class="axis" x1="${padding.left}" y1="${padding.top}" x2="${padding.left}" y2="${padding.top + plotHeight}" />
       <line class="axis" x1="${padding.left}" y1="${padding.top + plotHeight}" x2="${padding.left + plotWidth}" y2="${padding.top + plotHeight}" />
       ${yTicks
@@ -371,18 +400,6 @@ function renderChart(result) {
       ${years
         .map((year) => `<text class="axis-label" x="${xFor(year)}" y="${padding.top + plotHeight + 30}" text-anchor="middle">${year}</text>`)
         .join('')}
-      <g class="chart-legend">
-        ${chartSeries
-          .map((series, index) => {
-            const x = padding.left + (index % legendColumns) * 280;
-            const y = height - 24 * legendRows + Math.floor(index / legendColumns) * 22;
-            return `
-              <line class="trend-line" style="stroke: ${series.color}" x1="${x}" y1="${y}" x2="${x + 34}" y2="${y}" />
-              <text class="axis-label" x="${x + 44}" y="${y + 4}">${escapeHtml(series.label)}</text>
-            `;
-          })
-          .join('')}
-      </g>
     </svg>
   `;
 }

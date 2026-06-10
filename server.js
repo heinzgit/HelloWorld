@@ -11,12 +11,9 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '127.0.0.1';
-const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'https://example.com,http://localhost:3000,http://127.0.0.1:3000,http://localhost:3033,http://127.0.0.1:3033')
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter(Boolean);
 const rateLimitWindowMs = Number(process.env.API_RATE_LIMIT_WINDOW_MS || 60_000);
 const rateLimitMaxRequests = Number(process.env.API_RATE_LIMIT_MAX || 120);
+const requireKnownApiSource = process.env.API_REQUIRE_KNOWN_SOURCE === 'true';
 
 const dbConfig = {
   host: process.env.DB_HOST || '127.0.0.1',
@@ -39,52 +36,58 @@ if (process.env.NODE_ENV === 'production' && ['127.0.0.1', 'localhost'].includes
   );
 }
 
-const corsOptions = {
-  origin(origin, callback) {
-    if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true);
-      return;
-    }
-
-    callback(null, false);
-  }
-};
-
 const rateLimitBuckets = new Map();
+const configuredAllowedOrigins = parseAllowedOrigins(
+  process.env.API_ALLOWED_ORIGINS || process.env.ALLOWED_ORIGINS || ''
+);
+const defaultAllowedOrigins = parseAllowedOrigins([
+  `http://127.0.0.1:${port}`,
+  `http://localhost:${port}`
+]);
+const allowedApiOrigins = new Set(configuredAllowedOrigins.length ? configuredAllowedOrigins : defaultAllowedOrigins);
+
+if (configuredAllowedOrigins.length === 0) {
+  console.warn(
+    `API_ALLOWED_ORIGINS is not set. API source checks default to local development origins: ${[...allowedApiOrigins].join(', ')}`
+  );
+}
+
+function parseAllowedOrigins(value) {
+  const origins = Array.isArray(value) ? value : String(value).split(',');
+
+  return origins
+    .map((origin) => normalizeOrigin(origin, true))
+    .filter(Boolean);
+}
+
+function normalizeOrigin(value, warn = false) {
+  const trimmed = String(value || '').trim();
+  if (!trimmed) return '';
+
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    if (warn) console.warn(`Ignoring invalid API origin: ${trimmed}`);
+    return '';
+  }
+}
+
+function getRequestHostOrigins(req) {
+  const hostHeader = req.get('host');
+  if (!hostHeader) return new Set();
+
+  return new Set([`http://${hostHeader}`, `https://${hostHeader}`]);
+}
+
+function isAllowedRequestOrigin(req, origin) {
+  const normalizedOrigin = normalizeOrigin(origin);
+  if (!normalizedOrigin) return false;
+
+  return allowedApiOrigins.has(normalizedOrigin) || getRequestHostOrigins(req).has(normalizedOrigin);
+}
 
 function getClientIp(req) {
   return req.ip || req.socket.remoteAddress || 'unknown';
-}
-
-function isAllowedUrl(value) {
-  if (!value) return false;
-
-  try {
-    return allowedOrigins.includes(new URL(value).origin);
-  } catch {
-    return false;
-  }
-}
-
-function isAllowedApiSource(req) {
-  const origin = req.get('origin');
-  const referer = req.get('referer');
-  const secFetchSite = req.get('sec-fetch-site');
-
-  if (origin) return allowedOrigins.includes(origin);
-  if (referer) return isAllowedUrl(referer);
-  if (secFetchSite) return ['same-origin', 'same-site', 'none'].includes(secFetchSite);
-
-  return process.env.NODE_ENV !== 'production';
-}
-
-function apiSourceGuard(req, res, next) {
-  if (!isAllowedApiSource(req)) {
-    res.status(403).json({ message: 'API request origin is not allowed.' });
-    return;
-  }
-
-  next();
 }
 
 function apiRateLimit(req, res, next) {
@@ -112,9 +115,52 @@ function apiRateLimit(req, res, next) {
   next();
 }
 
-app.use(cors(corsOptions));
+function apiCorsOptions(req, callback) {
+  const origin = req.get('origin');
+
+  callback(null, {
+    origin: origin && isAllowedRequestOrigin(req, origin) ? origin : false,
+    methods: ['GET', 'OPTIONS'],
+    optionsSuccessStatus: 204,
+    maxAge: 86_400
+  });
+}
+
+function apiSourceGuard(req, res, next) {
+  const origin = req.get('origin');
+  const referer = req.get('referer');
+  const secFetchSite = req.get('sec-fetch-site')?.toLowerCase();
+
+  if (origin && !isAllowedRequestOrigin(req, origin)) {
+    res.status(403).json({ message: 'API request origin is not allowed.' });
+    return;
+  }
+
+  if (secFetchSite === 'cross-site' && (!origin || !isAllowedRequestOrigin(req, origin))) {
+    res.status(403).json({ message: 'Cross-site API requests are not allowed.' });
+    return;
+  }
+
+  if (referer) {
+    const refererOrigin = normalizeOrigin(referer);
+    if (!refererOrigin || !isAllowedRequestOrigin(req, refererOrigin)) {
+      res.status(403).json({ message: 'API request referrer is not allowed.' });
+      return;
+    }
+  }
+
+  if (requireKnownApiSource && !origin && !referer && !secFetchSite) {
+    res.status(403).json({ message: 'API request source could not be verified.' });
+    return;
+  }
+
+  next();
+}
+
 app.use(express.json());
-app.use('/api', apiSourceGuard, apiRateLimit);
+app.use('/api', apiSourceGuard);
+app.use('/api', cors(apiCorsOptions));
+app.use('/api', apiRateLimit);
 app.use(express.static(path.join(__dirname, 'public')));
 
 const pool = mysql.createPool(dbConfig);

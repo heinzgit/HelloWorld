@@ -40,12 +40,15 @@ DB_PORT=3306
 DB_USER=root
 DB_PASSWORD=your_password
 DB_NAME=your_database
-ALLOWED_ORIGINS=https://example.com,http://localhost:3000,http://127.0.0.1:3000
+API_ALLOWED_ORIGINS=https://example.com,http://localhost:3000,http://127.0.0.1:3000
+API_REQUIRE_KNOWN_SOURCE=false
 API_RATE_LIMIT_WINDOW_MS=60000
 API_RATE_LIMIT_MAX=120
 ```
 
-`ALLOWED_ORIGINS` 用逗号分隔允许访问 API 的网站来源。上线后请把 `https://example.com` 替换为真实域名。
+`API_ALLOWED_ORIGINS` 用逗号分隔允许访问 API 的网站来源。上线后请把 `https://example.com` 替换为真实域名。服务端会拒绝不在白名单内的 `Origin` / `Referer`，也会拒绝浏览器标记为跨站的 API 请求。
+
+`API_REQUIRE_KNOWN_SOURCE=true` 会进一步拒绝缺少 `Origin`、`Referer` 和 `Sec-Fetch-Site` 的 API 请求，可用于提高普通脚本直接调用的门槛；但它也可能影响健康检查、curl 调试或反向代理探活。来源检查不能替代登录鉴权，如果 API 数据需要按用户授权访问，应增加会话、令牌或签名校验。
 
 ## Docker 部署
 
@@ -64,7 +67,7 @@ docker run --rm -p 3000:3000 \
   -e DB_USER=root \
   -e DB_PASSWORD=your_password \
   -e DB_NAME=your_database \
-  -e ALLOWED_ORIGINS=https://example.com,http://localhost:3000,http://127.0.0.1:3000 \
+  -e API_ALLOWED_ORIGINS=https://example.com,http://localhost:3000,http://127.0.0.1:3000 \
   admission-score-query
 ```
 
