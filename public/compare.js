@@ -3,6 +3,7 @@ import { attachJuniorHighSuggest, attachSchoolSuggest } from './school-suggest.j
 const fields = ['school', 'year', 'districtName', 'batchType', 'juniorHighName'];
 const filterFields = ['year', 'districtName', 'batchType'];
 const defaultCriteriaCount = 2;
+const juniorHighIgnoredBatchTypes = new Set(['平行志愿', '名额分配到区']);
 const selectLabels = {
   year: '全部年份',
   districtName: '全部区',
@@ -110,6 +111,7 @@ function fillAllSelects() {
     filterFields.forEach((name) => {
       fillSelect(field(item, name), getSelectValues(name), selectLabels[name]);
     });
+    syncJuniorHighAvailability(item);
   });
 }
 
@@ -199,6 +201,10 @@ function createCriteriaItem(values = {}) {
     select.addEventListener('pointerdown', loadFilters);
   });
 
+  field(fieldset, 'batchType').addEventListener('change', () => {
+    syncJuniorHighAvailability(fieldset);
+  });
+
   fieldset.querySelector('.remove-compare-btn').addEventListener('click', () => {
     fieldset.remove();
     updateCriteriaLabels();
@@ -207,9 +213,18 @@ function createCriteriaItem(values = {}) {
 
   attachSchoolSuggest(field(fieldset, 'school'));
   attachJuniorHighSuggest(field(fieldset, 'juniorHighName'));
+  syncJuniorHighAvailability(fieldset);
   updateCriteriaLabels();
 
   return fieldset;
+}
+
+function syncJuniorHighAvailability(item) {
+  const juniorHighInput = field(item, 'juniorHighName');
+  const shouldIgnore = juniorHighIgnoredBatchTypes.has(field(item, 'batchType').value);
+  if (shouldIgnore) juniorHighInput.value = '';
+  juniorHighInput.disabled = shouldIgnore;
+  juniorHighInput.placeholder = shouldIgnore ? '该批次不按初中学校筛选' : '输入初中名称';
 }
 
 function resetCriteriaItems() {

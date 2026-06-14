@@ -17,6 +17,7 @@ const requireKnownApiSource = process.env.API_REQUIRE_KNOWN_SOURCE === 'true';
 const accessLogEnabled = process.env.API_ACCESS_LOG_ENABLED !== 'false';
 const accessLogTableName = normalizeSqlIdentifier(process.env.API_ACCESS_LOG_TABLE || 'api_access_log');
 const accessLogExcludedPaths = new Set([
+  '/api/access-logs',
   '/api/school-suggestions',
   '/api/junior-high-suggestions'
 ]);
@@ -141,7 +142,8 @@ function getApiFeature(apiPath) {
     '/api/junior-high-suggestions': 'junior_high_suggestions',
     '/api/scores': 'score_search',
     '/api/trend': 'trend_chart',
-    '/api/compare': 'score_compare'
+    '/api/compare': 'score_compare',
+    '/api/access-logs': 'access_log_viewer'
   };
 
   return featureMap[apiPath] || 'unknown_api';
@@ -308,6 +310,18 @@ function normalizeInt(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function normalizeDate(value) {
+  const date = normalizeText(value);
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '';
+}
+
+function normalizeTime(value) {
+  const time = normalizeText(value);
+  if (/^\d{2}:\d{2}$/.test(time)) return `${time}:00`;
+  if (/^\d{2}:\d{2}:\d{2}$/.test(time)) return time;
+  return '';
+}
+
 function normalizePage(value, fallback) {
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -383,6 +397,10 @@ function buildCompareRowKey(row) {
   ]);
 }
 
+function shouldIgnoreJuniorHighName(batchType) {
+  return ['平行志愿', '名额分配到区'].includes(batchType);
+}
+
 function buildWhere(query) {
   const where = [];
   const params = {};
@@ -421,7 +439,7 @@ function buildWhere(query) {
     params.schoolName = `%${schoolName}%`;
   }
 
-  if (juniorHighName) {
+  if (juniorHighName && !shouldIgnoreJuniorHighName(batchType)) {
     where.push('junior_high_name = :juniorHighName');
     params.juniorHighName = juniorHighName;
   }
@@ -445,6 +463,98 @@ function buildWhere(query) {
     sql: where.length ? `WHERE ${where.join(' AND ')}` : '',
     params
   };
+}
+
+function buildAccessLogWhere(query) {
+  const where = [];
+  const params = {};
+  const legacyDate = normalizeDate(query.date);
+  const startDate = normalizeDate(query.startDate) || legacyDate;
+  const endDate = normalizeDate(query.endDate) || legacyDate;
+  const timeFrom = normalizeTime(query.timeFrom);
+  const timeTo = normalizeTime(query.timeTo);
+  const apiName = normalizeText(query.apiName);
+
+  if (startDate) {
+    where.push('accessed_at >= TIMESTAMP(:startDate, :startTime)');
+    params.startDate = startDate;
+    params.startTime = timeFrom || '00:00:00';
+  }
+
+  if (endDate) {
+    where.push('accessed_at <= TIMESTAMP(:endDate, :endTime)');
+    params.endDate = endDate;
+    params.endTime = timeTo || '23:59:59';
+  }
+
+  if (!startDate && timeFrom) {
+    where.push('TIME(accessed_at) >= :timeFrom');
+    params.timeFrom = timeFrom;
+  }
+
+  if (!endDate && timeTo) {
+    where.push('TIME(accessed_at) <= :timeTo');
+    params.timeTo = timeTo;
+  }
+
+  if (apiName) {
+    where.push('(feature LIKE :apiName OR path LIKE :apiName)');
+    params.apiName = `%${apiName}%`;
+  }
+
+  return {
+    sql: where.length ? `WHERE ${where.join(' AND ')}` : '',
+    params
+  };
+}
+
+function parseLogQueryParams(value) {
+  if (value === null || value === undefined || value === '') return {};
+  if (typeof value === 'object') return value;
+
+  try {
+    return JSON.parse(value);
+  } catch {
+    return {};
+  }
+}
+
+function buildAccessLogDashboard(apiRows, statusRows) {
+  const statsByApi = new Map();
+
+  apiRows.forEach((row) => {
+    const key = `${row.feature}|${row.path}`;
+    statsByApi.set(key, {
+      feature: row.feature,
+      path: row.path,
+      total: row.total,
+      uniqueIpCount: row.uniqueIpCount,
+      statuses: []
+    });
+  });
+
+  statusRows.forEach((row) => {
+    const key = `${row.feature}|${row.path}`;
+    if (!statsByApi.has(key)) {
+      statsByApi.set(key, {
+        feature: row.feature,
+        path: row.path,
+        total: 0,
+        uniqueIpCount: 0,
+        statuses: []
+      });
+    }
+
+    statsByApi.get(key).statuses.push({
+      statusCode: row.statusCode,
+      count: row.count
+    });
+  });
+
+  return [...statsByApi.values()].map((item) => ({
+    ...item,
+    statuses: item.statuses.sort((a, b) => a.statusCode - b.statusCode)
+  }));
 }
 
 function getCompareCriteriaList(query) {
@@ -524,7 +634,7 @@ function buildCompareWhere(criteria, suffix) {
     params[`batchType${suffix}`] = criteria.batchType;
   }
 
-  if (criteria.juniorHighName) {
+  if (criteria.juniorHighName && !shouldIgnoreJuniorHighName(criteria.batchType)) {
     where.push(`junior_high_name = :juniorHighName${suffix}`);
     params[`juniorHighName${suffix}`] = criteria.juniorHighName;
   }
@@ -656,6 +766,87 @@ app.get('/api/filters', async (_req, res, next) => {
       years: years.map((item) => item.value),
       districts: districts.map((item) => item.value),
       batches: batches.map((item) => item.value)
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/access-logs', async (req, res, next) => {
+  try {
+    const page = normalizePage(req.query.page, 1);
+    const pageSize = Math.min(normalizePage(req.query.pageSize, 20), 100);
+    const offset = (page - 1) * pageSize;
+    const { sql, params } = buildAccessLogWhere(req.query);
+
+    const [countRows] = await pool.execute(
+      `SELECT COUNT(*) AS total FROM ${quoteIdentifier(accessLogTableName)} ${sql}`,
+      params
+    );
+
+    const [statsRows] = await pool.execute(
+      `SELECT COUNT(DISTINCT ip_address) AS uniqueIpCount FROM ${quoteIdentifier(accessLogTableName)} ${sql}`,
+      params
+    );
+
+    const [apiStatsRows] = await pool.execute(
+      `SELECT
+        feature,
+        path,
+        COUNT(*) AS total,
+        COUNT(DISTINCT ip_address) AS uniqueIpCount
+      FROM ${quoteIdentifier(accessLogTableName)}
+      ${sql}
+      GROUP BY feature, path
+      ORDER BY total DESC, feature ASC, path ASC`,
+      params
+    );
+
+    const [statusStatsRows] = await pool.execute(
+      `SELECT
+        feature,
+        path,
+        status_code AS statusCode,
+        COUNT(*) AS count
+      FROM ${quoteIdentifier(accessLogTableName)}
+      ${sql}
+      GROUP BY feature, path, status_code
+      ORDER BY feature ASC, path ASC, status_code ASC`,
+      params
+    );
+
+    const [rows] = await pool.execute(
+      `SELECT
+        id,
+        DATE_FORMAT(accessed_at, '%Y-%m-%d %H:%i:%s') AS accessedAt,
+        ip_address AS ipAddress,
+        ip_chain AS ipChain,
+        method,
+        path,
+        feature,
+        query_params AS queryParams,
+        status_code AS statusCode,
+        duration_ms AS durationMs,
+        user_agent AS userAgent,
+        origin,
+        referer
+      FROM ${quoteIdentifier(accessLogTableName)}
+      ${sql}
+      ORDER BY accessed_at DESC, id DESC
+      LIMIT ${pageSize} OFFSET ${offset}`,
+      params
+    );
+
+    res.json({
+      page,
+      pageSize,
+      total: countRows[0].total,
+      uniqueIpCount: statsRows[0].uniqueIpCount,
+      dashboard: buildAccessLogDashboard(apiStatsRows, statusStatsRows),
+      data: rows.map((row) => ({
+        ...row,
+        queryParams: parseLogQueryParams(row.queryParams)
+      }))
     });
   } catch (error) {
     next(error);

@@ -19,6 +19,7 @@ const fields = [
   'minScore',
   'maxScore'
 ];
+const juniorHighIgnoredBatchTypes = new Set(['平行志愿', '名额分配到区']);
 
 const elements = {
   rows: document.querySelector('#scoreRows'),
@@ -240,6 +241,14 @@ function fillSelect(id, values, label) {
   });
 }
 
+function syncJuniorHighAvailability() {
+  const juniorHighInput = field('juniorHighName');
+  const shouldIgnore = juniorHighIgnoredBatchTypes.has(field('batchType').value);
+  if (shouldIgnore) juniorHighInput.value = '';
+  juniorHighInput.disabled = shouldIgnore;
+  juniorHighInput.placeholder = shouldIgnore ? '该批次不按初中学校筛选' : '输入初中名称';
+}
+
 async function checkHealth() {
   try {
     const response = await fetch('/api/health');
@@ -345,7 +354,10 @@ fields.forEach((id) => {
   select.addEventListener('pointerdown', ensureFilters);
 });
 
+field('batchType').addEventListener('change', syncJuniorHighAvailability);
+
 attachSchoolSuggest(field('schoolName'));
 attachJuniorHighSuggest(field('juniorHighName'));
 
+syncJuniorHighAvailability();
 renderInitialState();
