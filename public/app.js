@@ -30,6 +30,7 @@ const elements = {
   trendChart: document.querySelector('#trendChart'),
   trendHint: document.querySelector('#trendHint'),
   searchBtn: document.querySelector('#searchBtn'),
+  openMapBtn: document.querySelector('#openMapBtn'),
   resetBtn: document.querySelector('#resetBtn'),
   prevPage: document.querySelector('#prevPage'),
   nextPage: document.querySelector('#nextPage')
@@ -73,9 +74,18 @@ function buildTrendParams() {
   return params;
 }
 
+function hasJuniorHighMapCriteria() {
+  return (
+    field('batchType').value.trim() === '名额分配到校' &&
+    field('year').value.trim() !== '' &&
+    field('districtName').value.trim() !== ''
+  );
+}
+
 function setLoading(isLoading) {
   state.loading = isLoading;
   elements.searchBtn.disabled = isLoading;
+  updateOpenMapButton();
   elements.prevPage.disabled = !state.hasSearched || isLoading || state.page <= 1;
   elements.nextPage.disabled = !state.hasSearched || isLoading || state.page * state.pageSize >= state.total;
 }
@@ -212,6 +222,29 @@ function updatePagination() {
   elements.pageText.textContent = `第 ${state.page} / ${totalPages} 页`;
   elements.prevPage.disabled = !state.hasSearched || state.loading || state.page <= 1;
   elements.nextPage.disabled = !state.hasSearched || state.loading || state.page >= totalPages;
+  updateOpenMapButton();
+}
+
+function updateOpenMapButton() {
+  elements.openMapBtn.disabled = state.loading || !hasJuniorHighMapCriteria();
+}
+
+function openJuniorHighMapWindow() {
+  if (!hasJuniorHighMapCriteria()) {
+    elements.resultHint.textContent = '请选择“名额分配到校”、具体年份和具体录取区后打开地图。';
+    return;
+  }
+
+  const params = buildTrendParams();
+  const features = [
+    'popup=yes',
+    'resizable=yes',
+    'scrollbars=yes',
+    'width=1280',
+    'height=860'
+  ].join(',');
+
+  window.open(`/junior-high-map.html?${params.toString()}`, 'juniorHighMap', features);
 }
 
 async function loadFilters() {
@@ -317,6 +350,7 @@ elements.searchBtn.addEventListener('click', () => {
 });
 
 elements.resetBtn.addEventListener('click', resetSearch);
+elements.openMapBtn.addEventListener('click', openJuniorHighMapWindow);
 
 elements.pageSize.addEventListener('change', () => {
   state.pageSize = Number(elements.pageSize.value);
@@ -355,9 +389,13 @@ fields.forEach((id) => {
 });
 
 field('batchType').addEventListener('change', syncJuniorHighAvailability);
+['year', 'districtName', 'batchType'].forEach((id) => {
+  field(id).addEventListener('change', updateOpenMapButton);
+});
 
 attachSchoolSuggest(field('schoolName'));
 attachJuniorHighSuggest(field('juniorHighName'));
 
 syncJuniorHighAvailability();
 renderInitialState();
+updateOpenMapButton();

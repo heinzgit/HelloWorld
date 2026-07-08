@@ -2,3 +2,15 @@ node_modules/
 .env
 npm-debug.log*
 admission-score-query.tar
+.work/node_modules
+outputs/namelist_excel/namelist_extracted.csv
+.gitignore
+outputs/namelist_excel/namelist_preview.png
+.gitignore
+outputs/namelist_excel/namelist_extracted.json
+outputs/namelist_excel/namelist.xlsx
+.work/extract_namelist.py
+.gitignore
+.work/build_namelist_workbook.mjs
+outputs/.DS_Store
+outputs/.DS_Store

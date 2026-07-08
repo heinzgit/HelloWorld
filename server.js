@@ -16,6 +16,11 @@ const rateLimitMaxRequests = Number(process.env.API_RATE_LIMIT_MAX || 120);
 const requireKnownApiSource = process.env.API_REQUIRE_KNOWN_SOURCE === 'true';
 const accessLogEnabled = process.env.API_ACCESS_LOG_ENABLED !== 'false';
 const accessLogTableName = normalizeSqlIdentifier(process.env.API_ACCESS_LOG_TABLE || 'api_access_log');
+const juniorHighLocationCacheTableName = normalizeSqlIdentifier(
+  process.env.JUNIOR_HIGH_LOCATION_CACHE_TABLE || 'junior_high_location_cache'
+);
+const baiduMapBrowserAk = process.env.BAIDU_MAP_BROWSER_AK || process.env.BAIDU_MAP_AK || '';
+const baiduMapServerAk = process.env.BAIDU_MAP_SERVER_AK || process.env.BAIDU_MAP_AK || baiduMapBrowserAk;
 const accessLogExcludedPaths = new Set([
   '/api/access-logs',
   '/api/school-suggestions',
@@ -143,6 +148,8 @@ function getApiFeature(apiPath) {
     '/api/scores': 'score_search',
     '/api/trend': 'trend_chart',
     '/api/compare': 'score_compare',
+    '/api/map-config': 'map_config',
+    '/api/junior-high-map-points': 'junior_high_map',
     '/api/access-logs': 'access_log_viewer'
   };
 
@@ -465,6 +472,219 @@ function buildWhere(query) {
   };
 }
 
+function hasRequiredJuniorHighMapFilters(query) {
+  return (
+    normalizeText(query.batchType) === '名额分配到校' &&
+    normalizeInt(query.year) !== null &&
+    normalizeText(query.districtName) !== ''
+  );
+}
+
+function parseCoordinate(value) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function formatScoreSummary(scores) {
+  const numericScores = scores.map((score) => Number(score)).filter(Number.isFinite);
+  if (!numericScores.length) return '-';
+
+  const minScore = Math.min(...numericScores);
+  const maxScore = Math.max(...numericScores);
+  const format = (score) => score.toFixed(1);
+  return minScore === maxScore ? format(minScore) : `${format(minScore)} - ${format(maxScore)}`;
+}
+
+function groupJuniorHighMapRows(rows) {
+  const groups = new Map();
+
+  rows.forEach((row) => {
+    const juniorHighName = normalizeText(row.juniorHighName);
+    if (!juniorHighName) return;
+
+    const key = `${row.districtName || ''}::${juniorHighName}`;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        juniorHighName,
+        districtName: row.districtName,
+        scores: [],
+        admissions: []
+      });
+    }
+
+    const group = groups.get(key);
+    group.scores.push(row.score);
+    group.admissions.push({
+      schoolName: row.schoolName,
+      score: row.score
+    });
+  });
+
+  return [...groups.values()].map((group) => ({
+    juniorHighName: group.juniorHighName,
+    districtName: group.districtName,
+    scoreSummary: formatScoreSummary(group.scores),
+    admissions: group.admissions.sort((a, b) => {
+      const scoreDiff = Number(b.score) - Number(a.score);
+      if (Number.isFinite(scoreDiff) && scoreDiff !== 0) return scoreDiff;
+      return String(a.schoolName || '').localeCompare(String(b.schoolName || ''), 'zh-Hans-CN');
+    })
+  }));
+}
+
+async function readJuniorHighLocationCache(districtName, juniorHighName) {
+  try {
+    const [rows] = await pool.execute(
+      `SELECT
+        address,
+        longitude,
+        latitude,
+        baidu_uid AS baiduUid,
+        status
+      FROM ${quoteIdentifier(juniorHighLocationCacheTableName)}
+      WHERE district_name = ? AND junior_high_name = ?
+      LIMIT 1`,
+      [districtName, juniorHighName]
+    );
+
+    return rows[0] || null;
+  } catch (error) {
+    console.warn(`Junior high location cache read failed: ${error.message}`);
+    return null;
+  }
+}
+
+async function writeJuniorHighLocationCache(districtName, juniorHighName, location) {
+  try {
+    await pool.execute(
+      `INSERT INTO ${quoteIdentifier(juniorHighLocationCacheTableName)} (
+        junior_high_name,
+        district_name,
+        address,
+        longitude,
+        latitude,
+        baidu_uid,
+        source,
+        status,
+        updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())
+      ON DUPLICATE KEY UPDATE
+        address = VALUES(address),
+        longitude = VALUES(longitude),
+        latitude = VALUES(latitude),
+        baidu_uid = VALUES(baidu_uid),
+        source = VALUES(source),
+        status = VALUES(status),
+        updated_at = NOW()`,
+      [
+        juniorHighName,
+        districtName,
+        location.address ?? null,
+        location.longitude,
+        location.latitude,
+        location.baiduUid || null,
+        location.source || 'baidu_place_search',
+        location.status
+      ]
+    );
+  } catch (error) {
+    console.warn(`Junior high location cache write failed: ${error.message}`);
+  }
+}
+
+async function fetchBaiduJuniorHighLocation(districtName, juniorHighName, address = '') {
+  if (!baiduMapServerAk) return null;
+
+  const queryAddress = normalizeText(address);
+  const query = queryAddress || `上海市${districtName}${juniorHighName}`;
+  const params = new URLSearchParams({
+    query,
+    region: '上海',
+    city_limit: 'true',
+    output: 'json',
+    ak: baiduMapServerAk
+  });
+
+  const response = await fetch(`https://api.map.baidu.com/place/v2/search?${params.toString()}`);
+  if (!response.ok) throw new Error(`Baidu place search failed with ${response.status}`);
+
+  const result = await response.json();
+  const item = Array.isArray(result.results) ? result.results[0] : null;
+  const lng = parseCoordinate(item?.location?.lng);
+  const lat = parseCoordinate(item?.location?.lat);
+
+  if (!item || lng === null || lat === null) return null;
+
+  return {
+    address: queryAddress || item.address || '',
+    longitude: lng,
+    latitude: lat,
+    baiduUid: item.uid || '',
+    source: queryAddress ? 'manual_address_baidu_place_search' : 'baidu_place_search',
+    status: 'resolved'
+  };
+}
+
+async function resolveJuniorHighLocation(districtName, juniorHighName) {
+  const cached = await readJuniorHighLocationCache(districtName, juniorHighName);
+  const cachedLng = parseCoordinate(cached?.longitude);
+  const cachedLat = parseCoordinate(cached?.latitude);
+  const cachedAddress = normalizeText(cached?.address);
+  const cachedStatus = normalizeText(cached?.status);
+  const shouldRefreshFromManualAddress = cachedAddress && !cachedStatus;
+
+  if (!shouldRefreshFromManualAddress && cachedStatus === 'resolved' && cachedLng !== null && cachedLat !== null) {
+    return {
+      address: cached.address || '',
+      longitude: cachedLng,
+      latitude: cachedLat,
+      baiduUid: cached.baiduUid || '',
+      source: 'cache',
+      status: 'resolved'
+    };
+  }
+
+  if (!shouldRefreshFromManualAddress && cachedStatus === 'unresolved') return null;
+
+  if (!baiduMapServerAk) {
+    if (cachedLng !== null && cachedLat !== null) {
+      return {
+        address: cachedAddress,
+        longitude: cachedLng,
+        latitude: cachedLat,
+        baiduUid: cached?.baiduUid || '',
+        source: 'cache',
+        status: 'resolved'
+      };
+    }
+
+    return null;
+  }
+
+  try {
+    const location = await fetchBaiduJuniorHighLocation(
+      districtName,
+      juniorHighName,
+      shouldRefreshFromManualAddress ? cachedAddress : ''
+    );
+    if (location) {
+      await writeJuniorHighLocationCache(districtName, juniorHighName, location);
+      return location;
+    }
+
+    await writeJuniorHighLocationCache(districtName, juniorHighName, {
+      address: cachedAddress,
+      longitude: null,
+      latitude: null,
+      status: 'unresolved'
+    });
+    return null;
+  } catch (error) {
+    console.warn(`Junior high location lookup failed for ${juniorHighName}: ${error.message}`);
+    return null;
+  }
+}
+
 function buildAccessLogWhere(query) {
   const where = [];
   const params = {};
@@ -766,6 +986,79 @@ app.get('/api/filters', async (_req, res, next) => {
       years: years.map((item) => item.value),
       districts: districts.map((item) => item.value),
       batches: batches.map((item) => item.value)
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/map-config', (_req, res) => {
+  res.json({
+    baiduMapAk: baiduMapBrowserAk,
+    enabled: Boolean(baiduMapBrowserAk)
+  });
+});
+
+app.get('/api/junior-high-map-points', async (req, res, next) => {
+  try {
+    if (!hasRequiredJuniorHighMapFilters(req.query)) {
+      res.json({
+        available: false,
+        message: '请选择“名额分配到校”、具体年份和具体录取区后查看初中学校地图。',
+        points: [],
+        unresolved: []
+      });
+      return;
+    }
+
+    const { sql, params } = buildWhere(req.query);
+    const [rows] = await pool.execute(
+      `SELECT
+        year,
+        district_name AS districtName,
+        batch_type AS batchType,
+        junior_high_name AS juniorHighName,
+        school_name AS schoolName,
+        CAST(score AS CHAR) AS score
+      FROM admission_score
+      ${sql}
+      AND junior_high_name IS NOT NULL
+      AND junior_high_name <> ""
+      ORDER BY junior_high_name ASC, score DESC, school_name ASC`,
+      params
+    );
+
+    const groups = groupJuniorHighMapRows(rows);
+    const points = [];
+    const unresolved = [];
+
+    for (const group of groups) {
+      const location = await resolveJuniorHighLocation(group.districtName, group.juniorHighName);
+
+      if (location) {
+        points.push({
+          ...group,
+          address: location.address,
+          longitude: location.longitude,
+          latitude: location.latitude,
+          locationSource: location.source
+        });
+      } else {
+        unresolved.push({
+          juniorHighName: group.juniorHighName,
+          districtName: group.districtName,
+          scoreSummary: group.scoreSummary
+        });
+      }
+    }
+
+    res.json({
+      available: points.length > 0,
+      message: points.length
+        ? `已定位 ${points.length} 所初中学校。`
+        : '当前结果中的初中学校暂未定位，请检查百度地图 AK 或定位缓存表。',
+      points,
+      unresolved
     });
   } catch (error) {
     next(error);
